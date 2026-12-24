@@ -2,15 +2,16 @@
 __pycache__/
 *.py[cod]
 venv/
+.venv/
+
+# Environment files
 .env
+.env.*
+!.env.example
 
 # Node
 node_modules/
 dist/
-
-# Environment files
-.env.*
-!.env.example
 
 # Editor
 .vscode/
@@ -19,3 +20,11 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Generated video and temporary files
+*.tmp
+*.log
+
+# Generated backend test images
+/backend/test_bw.png
+/backend/test_colour.png
