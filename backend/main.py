@@ -11,6 +11,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from processor import convert_frame
 
@@ -18,12 +19,16 @@ from processor import convert_frame
 app = FastAPI(
     title="Ascii-Pixel API",
     description="Convert videos into ASCII animations.",
-    version="1.1.0"
+    version="1.2.0"
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "https://ascii-pixel-theta.vercel.app",
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -40,7 +45,8 @@ def run_ffmpeg(command):
     result = subprocess.run(
         command,
         capture_output=True,
-        text=True
+        text=True,
+        timeout=600
     )
 
     if result.returncode != 0:
@@ -59,57 +65,46 @@ def has_audio(video_path):
             str(video_path)
         ],
         capture_output=True,
-        text=True
+        text=True,
+        timeout=60
     )
 
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def detect_vertical_crop(cap):
-    """
-    Detect horizontal black bars at the top and bottom.
-
-    Samples multiple frames and calculates one stable crop
-    for the entire video. This prevents crop flickering.
-    """
-
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     if width <= 0 or height <= 0 or total_frames <= 0:
-        return 0, height
+        return 0, max(height, 0)
 
     sample_count = min(30, total_frames)
-
     active_counts = np.zeros(height, dtype=np.int32)
+    successful_samples = 0
 
     for i in range(sample_count):
-
         frame_number = int(
             i * (total_frames - 1) / max(1, sample_count - 1)
         )
 
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
-
         success, frame = cap.read()
 
         if not success:
             continue
 
+        successful_samples += 1
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        # Count visible pixels in each row.
         visible_ratio = np.mean(gray > 18, axis=1)
-
         active_rows = visible_ratio > 0.01
-
         active_counts += active_rows.astype(np.int32)
 
-    # A row must contain visible content in at least
-    # 15% of successfully sampled frames.
-    required_samples = max(1, int(sample_count * 0.15))
+    if successful_samples == 0:
+        return 0, height
 
+    required_samples = max(1, int(successful_samples * 0.15))
     active_rows = np.where(active_counts >= required_samples)[0]
 
     if len(active_rows) == 0:
@@ -118,34 +113,26 @@ def detect_vertical_crop(cap):
     top = int(active_rows[0])
     bottom = int(active_rows[-1]) + 1
 
-    # Avoid aggressive cropping.
-    cropped_height = bottom - top
-
-    if cropped_height < height * 0.35:
+    if bottom - top < height * 0.35:
         return 0, height
 
-    # Add padding around the detected content.
     padding = int(height * 0.015)
-
     top = max(0, top - padding)
     bottom = min(height, bottom + padding)
 
-    # Do not crop when the detected borders are insignificant.
     if top < height * 0.02 and bottom > height * 0.98:
         return 0, height
 
-    # Keep even dimensions for video encoding.
     if top % 2:
         top = max(0, top - 1)
 
     if bottom % 2:
-        bottom = min(height, bottom - 1)
+        bottom = max(0, bottom - 1)
 
     return top, bottom
 
 
 def encode_browser_video(input_path, output_path, audio_path=None):
-
     command = [
         "ffmpeg", "-y",
         "-i", str(input_path)
@@ -186,6 +173,139 @@ def encode_browser_video(input_path, output_path, audio_path=None):
     run_ffmpeg(command)
 
 
+def process_video(
+    input_path,
+    temp_dir,
+    mode,
+    columns,
+    font_size,
+    background,
+    audio_mode,
+    crop_mode
+):
+    input_path = Path(input_path)
+    temp_dir = Path(temp_dir)
+
+    silent_path = temp_dir / "ascii_silent.mp4"
+    output_path = temp_dir / "ascii_output.mp4"
+
+    cap = cv2.VideoCapture(str(input_path))
+
+    if not cap.isOpened():
+        raise ValueError("Cannot open uploaded video.")
+
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+
+        if not 1 <= fps <= 120:
+            fps = 30.0
+
+        if crop_mode == "auto":
+            crop_top, crop_bottom = detect_vertical_crop(cap)
+        else:
+            original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            crop_top, crop_bottom = 0, original_height
+
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ret, frame = cap.read()
+
+        if not ret:
+            raise ValueError("Video contains no readable frames.")
+
+        frame = frame[crop_top:crop_bottom, :]
+
+        first_image = convert_frame(
+            frame,
+            columns=columns,
+            mode=mode,
+            font_size=font_size,
+            background=background
+        )
+
+        output_width, output_height = first_image.size
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(
+            str(silent_path),
+            fourcc,
+            fps,
+            (output_width, output_height)
+        )
+
+        if not writer.isOpened():
+            raise RuntimeError("Could not create intermediate video.")
+
+        try:
+            while ret:
+                ascii_image = convert_frame(
+                    frame,
+                    columns=columns,
+                    mode=mode,
+                    font_size=font_size,
+                    background=background
+                )
+
+                frame_array = cv2.cvtColor(
+                    np.asarray(ascii_image),
+                    cv2.COLOR_RGB2BGR
+                )
+
+                writer.write(frame_array)
+
+                ret, frame = cap.read()
+
+                if ret:
+                    frame = frame[crop_top:crop_bottom, :]
+
+        finally:
+            writer.release()
+
+    finally:
+        cap.release()
+
+    audio_exists = has_audio(input_path)
+
+    if audio_mode == "original" and audio_exists:
+        encode_browser_video(
+            silent_path,
+            output_path,
+            audio_path=input_path
+        )
+    else:
+        encode_browser_video(silent_path, output_path)
+
+    if audio_mode == "separate":
+        if not audio_exists:
+            raise ValueError(
+                "The uploaded video does not contain audio."
+            )
+
+        audio_path = temp_dir / "original_audio.m4a"
+
+        run_ffmpeg([
+            "ffmpeg", "-y",
+            "-i", str(input_path),
+            "-vn",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            str(audio_path)
+        ])
+
+        zip_path = temp_dir / "ascii_result.zip"
+
+        with zipfile.ZipFile(
+            zip_path,
+            "w",
+            zipfile.ZIP_DEFLATED
+        ) as archive:
+            archive.write(output_path, "ascii_video.mp4")
+            archive.write(audio_path, "original_audio.m4a")
+
+        return zip_path, "ascii_result.zip", "application/zip"
+
+    return output_path, "ascii_video.mp4", "video/mp4"
+
+
 @app.get("/")
 def home():
     return {
@@ -212,7 +332,6 @@ async def convert_video(
     audio_mode: str = Form("original"),
     crop_mode: str = Form("original"),
 ):
-
     if not file.filename:
         raise HTTPException(400, "No filename provided.")
 
@@ -239,18 +358,13 @@ async def convert_video(
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         raise HTTPException(500, "FFmpeg and FFprobe are required.")
 
-    temp_dir = tempfile.mkdtemp(prefix="ascii_pixel_")
+    temp_dir = Path(tempfile.mkdtemp(prefix="ascii_pixel_"))
+    input_path = temp_dir / f"input{extension}"
 
     try:
-        input_path = Path(temp_dir) / f"input{extension}"
-        silent_path = Path(temp_dir) / "ascii_silent.mp4"
-        output_path = Path(temp_dir) / "ascii_output.mp4"
-
-        # Save uploaded video.
         total_size = 0
 
         with open(input_path, "wb") as destination:
-
             while True:
                 chunk = await file.read(1024 * 1024)
 
@@ -272,153 +386,26 @@ async def convert_video(
         if total_size == 0:
             raise HTTPException(400, "Uploaded video is empty.")
 
-        cap = cv2.VideoCapture(str(input_path))
-
-        if not cap.isOpened():
-            raise HTTPException(400, "Cannot open uploaded video.")
-
-        fps = cap.get(cv2.CAP_PROP_FPS)
-
-        if not 1 <= fps <= 120:
-            fps = 30.0
-
-        # Determine one crop for the entire video.
-        if crop_mode == "auto":
-            crop_top, crop_bottom = detect_vertical_crop(cap)
-        else:
-            original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            crop_top, crop_bottom = 0, original_height
-
-        # Start processing from the first frame.
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-        ret, frame = cap.read()
-
-        if not ret:
-            cap.release()
-            raise HTTPException(400, "Video contains no readable frames.")
-
-        # Apply crop before ASCII conversion.
-        frame = frame[crop_top:crop_bottom, :]
-
-        first_image = convert_frame(
-            frame,
-            columns=columns,
-            mode=mode,
-            font_size=font_size,
-            background=background
+        # Run CPU-heavy OpenCV and FFmpeg work outside the event loop.
+        result_path, filename, media_type = await run_in_threadpool(
+            process_video,
+            input_path,
+            temp_dir,
+            mode,
+            columns,
+            font_size,
+            background,
+            audio_mode,
+            crop_mode
         )
-
-        output_width, output_height = first_image.size
-
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-
-        writer = cv2.VideoWriter(
-            str(silent_path),
-            fourcc,
-            fps,
-            (output_width, output_height)
-        )
-
-        if not writer.isOpened():
-            cap.release()
-            raise RuntimeError("Could not create intermediate video.")
-
-        try:
-            # First frame has already been read.
-            while ret:
-
-                cropped_frame = frame
-
-                ascii_image = convert_frame(
-                    cropped_frame,
-                    columns=columns,
-                    mode=mode,
-                    font_size=font_size,
-                    background=background
-                )
-
-                frame_array = cv2.cvtColor(
-                    np.asarray(ascii_image),
-                    cv2.COLOR_RGB2BGR
-                )
-
-                writer.write(frame_array)
-
-                ret, frame = cap.read()
-
-                if ret:
-                    frame = frame[crop_top:crop_bottom, :]
-
-        finally:
-            cap.release()
-            writer.release()
-
-        audio_exists = has_audio(input_path)
-
-        if audio_mode == "original" and audio_exists:
-
-            encode_browser_video(
-                silent_path,
-                output_path,
-                audio_path=input_path
-            )
-
-        else:
-
-            encode_browser_video(
-                silent_path,
-                output_path
-            )
-
-        if audio_mode == "separate":
-
-            if not audio_exists:
-                raise HTTPException(
-                    400,
-                    "The uploaded video does not contain audio."
-                )
-
-            audio_path = Path(temp_dir) / "original_audio.m4a"
-
-            run_ffmpeg([
-                "ffmpeg", "-y",
-                "-i", str(input_path),
-                "-vn",
-                "-c:a", "aac",
-                "-b:a", "192k",
-                str(audio_path)
-            ])
-
-            zip_path = Path(temp_dir) / "ascii_result.zip"
-
-            with zipfile.ZipFile(
-                zip_path,
-                "w",
-                zipfile.ZIP_DEFLATED
-            ) as archive:
-
-                archive.write(output_path, "ascii_video.mp4")
-                archive.write(audio_path, "original_audio.m4a")
-
-            return FileResponse(
-                zip_path,
-                filename="ascii_result.zip",
-                media_type="application/zip",
-                background=BackgroundTask(
-                    shutil.rmtree,
-                    temp_dir,
-                    ignore_errors=True
-                )
-            )
 
         return FileResponse(
-            output_path,
-            filename="ascii_video.mp4",
-            media_type="video/mp4",
+            result_path,
+            filename=filename,
+            media_type=media_type,
             background=BackgroundTask(
                 shutil.rmtree,
-                temp_dir,
+                str(temp_dir),
                 ignore_errors=True
             )
         )
@@ -434,6 +421,9 @@ async def convert_video(
             500,
             f"Video processing failed: {str(error)}"
         )
+
+    finally:
+        await file.close()
 
 
 if __name__ == "__main__":
