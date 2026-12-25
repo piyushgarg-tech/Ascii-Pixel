@@ -1,23 +1,28 @@
+from pathlib import Path
 
 import cv2
 
 from processor import convert_frame
 
-video = cv2.VideoCapture("python-reference/eye.mp4")
+BACKEND = Path(__file__).resolve().parent
+VIDEO = BACKEND.parent / "python-reference" / "eye.mp4"
 
-success, frame = video.read()
 
-if not success:
-    raise RuntimeError("Could not read video.")
+def main():
+    video = cv2.VideoCapture(str(VIDEO))
+    try:
+        success, frame = video.read()
+    finally:
+        video.release()
 
-# Colour output
-colour = convert_frame(frame, columns=110, mode="color")
-colour.save("backend/test_colour.png")
+    if not success:
+        raise SystemExit(f"Could not read video: {VIDEO}")
 
-# Black and white output
-bw = convert_frame(frame, columns=110, mode="bw")
-bw.save("backend/test_bw.png")
+    for mode, name in (("color", "test_colour.png"), ("bw", "test_bw.png")):
+        image = convert_frame(frame, columns=110, mode=mode)
+        image.save(BACKEND / name)
+        print(f"Saved {name} ({image.width}x{image.height})")
 
-video.release()
 
-print("Both ASCII images generated successfully!")
+if __name__ == "__main__":
+    main()

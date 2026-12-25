@@ -84,6 +84,13 @@ function App() {
   const [resultName, setResultName] = useState('')
   const [isVideo, setIsVideo] = useState(false)
   const [dragActive, setDragActive] = useState(false)
+  const [serverStatus, setServerStatus] = useState('CHECKING SERVER')
+
+  useEffect(() => {
+    fetch(API_URL.replace('/api/convert', '/health'))
+      .then((res) => setServerStatus(res.ok ? 'BACKEND READY' : 'BACKEND ERROR'))
+      .catch(() => setServerStatus('BACKEND OFFLINE'))
+  }, [])
 
   // Create and clean up the local video preview URL.
   useEffect(() => {
@@ -240,9 +247,9 @@ function App() {
       }, 100)
     } catch (err) {
       setError(
-        err instanceof Error
+        err instanceof Error && !(err instanceof TypeError)
           ? err.message
-          : 'Unable to connect to the conversion server.',
+          : 'Cannot reach the server. Check that the backend is running.',
       )
     } finally {
       setLoading(false)
@@ -401,7 +408,7 @@ function App() {
           </div>
           <div className="studio-status">
             <span className="status-pulse" />
-            BACKEND READY
+            {serverStatus}
           </div>
         </div>
 

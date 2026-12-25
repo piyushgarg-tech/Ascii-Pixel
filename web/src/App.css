@@ -2310,3 +2310,12 @@ button:disabled {
     margin-left: 55px;
   }
 }
+
+/* Readable text sizes and straight hero art */
+.ascii-art { width: max-content; max-width: 100%; margin-inline: auto; text-align: left; }
+.panel-note, .setting-hint, .range-caption, .proof-item, .video-meta span,
+.preview-heading, .comparison-label, .studio-status, .floating-chip,
+.hero-bottom-label, .upload-empty small, .format-tags span { font-size: 11px; }
+.setting-description, .processing-note p, .preset-card small, .style-card small,
+.audio-option small, .option-copy small, .footer p, .copyright,
+.error-banner p, .tips-card p, .format-card p { font-size: 12px; }
