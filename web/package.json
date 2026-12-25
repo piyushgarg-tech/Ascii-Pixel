@@ -10,6 +10,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "fflate": "^0.8.4",
+    "mediabunny": "^1.66.8",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

@@ -2,8 +2,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, DragEvent, SyntheticEvent } from 'react'
 import './App.css'
+import { convertInBrowser } from './asciiConverter'
 
-const API_URL = `${(import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '')}/api/convert`
 const MAX_FILE_SIZE = 200 * 1024 * 1024
 
 type Mode = 'color' | 'bw'
@@ -84,13 +84,7 @@ function App() {
   const [resultName, setResultName] = useState('')
   const [isVideo, setIsVideo] = useState(false)
   const [dragActive, setDragActive] = useState(false)
-  const [serverStatus, setServerStatus] = useState('CHECKING SERVER')
-
-  useEffect(() => {
-    fetch(API_URL.replace('/api/convert', '/health'))
-      .then((res) => setServerStatus(res.ok ? 'BACKEND READY' : 'BACKEND ERROR'))
-      .catch(() => setServerStatus('BACKEND OFFLINE'))
-  }, [])
+  const [progress, setProgress] = useState(0)
 
   // Create and clean up the local video preview URL.
   useEffect(() => {
@@ -122,10 +116,10 @@ function App() {
   function selectFile(selected?: File) {
     if (!selected) return
 
-    const allowed = /\.(mp4|mov|avi|mkv|webm)$/i
+    const allowed = /\.(mp4|mov|mkv|webm)$/i
 
     if (!allowed.test(selected.name)) {
-      setError('Choose a supported video: MP4, MOV, AVI, MKV or WEBM.')
+      setError('Choose a supported video: MP4, MOV, MKV or WEBM.')
       return
     }
 
@@ -190,54 +184,19 @@ function App() {
     if (!file || loading) return
 
     setLoading(true)
+    setProgress(0)
     setError('')
     clearResult()
 
-    const form = new FormData()
-    form.append('file', file)
-    form.append('mode', mode)
-    form.append('columns', String(columns))
-    form.append('font_size', String(fontSize))
-    form.append('background', background)
-    form.append('audio_mode', audioMode)
-    form.append('crop_mode', cropMode)
-
     try {
-      const response = await fetch(API_URL, {
-        method: 'POST',
-        body: form,
-      })
-
-      if (!response.ok) {
-        let message = `Conversion failed (${response.status})`
-
-        try {
-          const data = await response.json()
-          if (typeof data.detail === 'string') {
-            message = data.detail
-          }
-        } catch {
-          // Use the fallback message if the server response is not JSON.
-        }
-
-        throw new Error(message)
-      }
-
-      const blob = await response.blob()
-
-      if (!blob.size) {
-        throw new Error('The server returned an empty result.')
-      }
-
-      const url = URL.createObjectURL(blob)
-      const videoResult = blob.type.startsWith('video/')
-
-      setResultUrl(url)
-      setResultName(
-        audioMode === 'separate'
-          ? 'ascii_result.zip'
-          : 'ascii_video.mp4',
+      const blob = await convertInBrowser(
+        file,
+        { mode, columns, fontSize, background, audioMode, cropMode },
+        setProgress,
       )
+      const videoResult = blob.type.startsWith('video/')
+      setResultUrl(URL.createObjectURL(blob))
+      setResultName(videoResult ? 'ascii_video.mp4' : 'ascii_result.zip')
       setIsVideo(videoResult)
 
       window.setTimeout(() => {
@@ -246,11 +205,7 @@ function App() {
           ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }, 100)
     } catch (err) {
-      setError(
-        err instanceof Error && !(err instanceof TypeError)
-          ? err.message
-          : 'Cannot reach the server. Check that the backend is running.',
-      )
+      setError(err instanceof Error ? err.message : 'Conversion failed.')
     } finally {
       setLoading(false)
     }
@@ -408,7 +363,7 @@ function App() {
           </div>
           <div className="studio-status">
             <span className="status-pulse" />
-            {serverStatus}
+            RUNS IN YOUR BROWSER
           </div>
         </div>
 
@@ -420,7 +375,7 @@ function App() {
                   <span className="panel-index">01</span>
                   <h3>Your source video</h3>
                 </div>
-                <span className="panel-note">MP4 · MOV · AVI · MKV · WEBM</span>
+                <span className="panel-note">MP4 · MOV · MKV · WEBM</span>
               </div>
 
               <div
@@ -445,7 +400,7 @@ function App() {
                 <input
                   ref={inputRef}
                   type="file"
-                  accept=".mp4,.mov,.avi,.mkv,.webm,video/*"
+                  accept=".mp4,.mov,.mkv,.webm,video/*"
                   hidden
                   onChange={handleInput}
                 />
@@ -733,7 +688,7 @@ function App() {
               {loading ? (
                 <>
                   <span className="spinner" />
-                  Creating your ASCII video…
+                  Creating your ASCII video… {progress}%
                 </>
               ) : (
                 <>
@@ -747,7 +702,7 @@ function App() {
             <div className="processing-note">
               <span>◈</span>
               <p>
-                Your video is uploaded to the configured backend for conversion. Keep this tab open until the result is ready.
+                Your video stays on your device. Keep this tab open until the result is ready.
               </p>
             </div>
           </div>
@@ -805,7 +760,7 @@ function App() {
               <div className="format-tags">
                 <span>MP4</span>
                 <span>MOV</span>
-                <span>AVI</span>
+                
                 <span>MKV</span>
                 <span>WEBM</span>
               </div>
